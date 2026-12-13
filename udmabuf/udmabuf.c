@@ -180,12 +180,12 @@ static int stat_failed;
 module_param(stat_failed, int, 0444);
 MODULE_PARM_DESC(stat_failed, "create attempts this module rejected (read-only).");
 
-/* On by default: msm_vidc and the panel both need it.  Read at each create, so it can still be
- * flipped at runtime; buffers already exported keep whatever ops they were born with. */
-static bool msm_prime = true;
+/* Off by default; crosvm --kms-display enables it via MsmPrime::enable() before the guest
+ * allocates scanout buffers, and only when all three mem_buf symbols pass kCFI hash check. */
+static bool msm_prime = false;
 module_param(msm_prime, bool, 0644);
 MODULE_PARM_DESC(msm_prime,
-	"Export new dma-bufs as Qualcomm mem_buf buffers so msm_drm can PRIME-import them (scanout). Default on.");
+	"Export new dma-bufs as Qualcomm mem_buf buffers so msm_drm can PRIME-import them (scanout). Default off.");
 
 static int stat_mem_buf;
 module_param(stat_mem_buf, int, 0444);
@@ -270,12 +270,64 @@ static int (*ukv_mb_dma_buf_attach)(struct dma_buf *dmabuf,
 static struct mem_buf_vmperm *(*ukv_mb_vmperm_alloc)(struct sg_table *sgt);
 static int (*ukv_mb_vmperm_release)(struct mem_buf_vmperm *vmperm);
 
+static int ukv_proto_mb_attach(struct dma_buf *dmabuf,
+			       struct dma_buf_attachment *attachment)
+{
+	WARN_ON_ONCE(1);
+	return -EINVAL;
+}
+static struct mem_buf_vmperm *ukv_proto_mb_alloc(struct sg_table *sgt)
+{
+	WARN_ON_ONCE(1);
+	return ERR_PTR(-EINVAL);
+}
+static int ukv_proto_mb_release(struct mem_buf_vmperm *vmperm)
+{
+	WARN_ON_ONCE(1);
+	return -EINVAL;
+}
+
+#define UKV_A64_NOP	0xd503201fU
+
+static bool ukv_same_cfi(const void *ours, unsigned long theirs, const char *name)
+{
+#ifdef CONFIG_CFI_CLANG
+	const u32 *a = ours, *b = (const u32 *)theirs;
+	int i;
+
+	for (i = 1; i <= 4; i++) {
+		u32 want = READ_ONCE(a[-i]), have = READ_ONCE(b[-i]);
+
+		if (want != have) {
+			pr_warn("msm_prime: %s kCFI hash mismatch (have %08x, want %08x): disabled safely\n",
+				name, have, want);
+			return false;
+		}
+		if (want != UKV_A64_NOP)
+			return true;
+	}
+	pr_warn("msm_prime: no kCFI hash found before %s proto: disabled safely\n", name);
+	return false;
+#else
+	return true;
+#endif
+}
+
+static unsigned long ukv_mb_sym(const char *name, const void *proto)
+{
+	unsigned long addr = ukv_sym(name);
+
+	if (!addr)
+		return 0;
+	return ukv_same_cfi(proto, addr, name) ? addr : 0;
+}
+
 static void ukv_resolve_optional(void)
 {
 	ukv_lookup_size_offset = (void *)ukv_sym("kallsyms_lookup_size_offset");
-	ukv_mb_dma_buf_attach = (void *)ukv_sym("mem_buf_dma_buf_attach");
-	ukv_mb_vmperm_alloc = (void *)ukv_sym("mem_buf_vmperm_alloc");
-	ukv_mb_vmperm_release = (void *)ukv_sym("mem_buf_vmperm_release");
+	ukv_mb_dma_buf_attach = (void *)ukv_mb_sym("mem_buf_dma_buf_attach", ukv_proto_mb_attach);
+	ukv_mb_vmperm_alloc = (void *)ukv_mb_sym("mem_buf_vmperm_alloc", ukv_proto_mb_alloc);
+	ukv_mb_vmperm_release = (void *)ukv_mb_sym("mem_buf_vmperm_release", ukv_proto_mb_release);
 }
 
 /* ------------------------------------------------------------------------- */
