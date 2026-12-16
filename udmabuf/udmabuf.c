@@ -80,6 +80,7 @@
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
 #include <linux/udmabuf.h>
 #include <uapi/linux/fcntl.h>
 
@@ -180,12 +181,12 @@ static int stat_failed;
 module_param(stat_failed, int, 0444);
 MODULE_PARM_DESC(stat_failed, "create attempts this module rejected (read-only).");
 
-/* Off by default; crosvm --kms-display enables it via MsmPrime::enable() before the guest
- * allocates scanout buffers, and only when all three mem_buf symbols pass kCFI hash check. */
-static bool msm_prime = false;
+/* On by default: msm_vidc and the panel both need it.  Read at each create, so it can still be
+ * flipped at runtime; buffers already exported keep whatever ops they were born with. */
+static bool msm_prime = true;
 module_param(msm_prime, bool, 0644);
 MODULE_PARM_DESC(msm_prime,
-	"Export new dma-bufs as Qualcomm mem_buf buffers so msm_drm can PRIME-import them (scanout). Default off.");
+	"Export new dma-bufs as Qualcomm mem_buf buffers so msm_drm can PRIME-import them (scanout). Default on.");
 
 static int stat_mem_buf;
 module_param(stat_mem_buf, int, 0444);
@@ -287,28 +288,33 @@ static int ukv_proto_mb_release(struct mem_buf_vmperm *vmperm)
 	return -EINVAL;
 }
 
-#define UKV_A64_NOP	0xd503201fU
-
+/*
+ * ARM64 Clang kCFI places each address-taken function's 32-bit type hash immediately before its
+ * entry point (offset -4), matching what indirect call sites check via `ldur w16, [xN, #-4]`.
+ * With CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS, two pre-entry slots (-8..-4) carry a struct ftrace_ops
+ * pointer on traceable functions (not on notrace ones), so fail closed rather than guessing.
+ */
 static bool ukv_same_cfi(const void *ours, unsigned long theirs, const char *name)
 {
-#ifdef CONFIG_CFI_CLANG
-	const u32 *a = ours, *b = (const u32 *)theirs;
-	int i;
-
-	for (i = 1; i <= 4; i++) {
-		u32 want = READ_ONCE(a[-i]), have = READ_ONCE(b[-i]);
-
-		if (want != have) {
-			pr_warn("msm_prime: %s kCFI hash mismatch (have %08x, want %08x): disabled safely\n",
-				name, have, want);
-			return false;
-		}
-		if (want != UKV_A64_NOP)
-			return true;
-	}
-	pr_warn("msm_prime: no kCFI hash found before %s proto: disabled safely\n", name);
+#if !defined(CONFIG_CFI_CLANG)
+	return true;
+#elif defined(CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS)
+	pr_warn("msm_prime: %s kCFI check unsupported with DYNAMIC_FTRACE_WITH_CALL_OPS: disabled safely\n",
+		name);
 	return false;
 #else
+	u32 want, have;
+
+	if (get_kernel_nofault(want, (const u32 *)ours - 1) ||
+	    get_kernel_nofault(have, (const u32 *)theirs - 1)) {
+		pr_warn("msm_prime: %s kCFI hash unreadable: disabled safely\n", name);
+		return false;
+	}
+	if (want != have) {
+		pr_warn("msm_prime: %s kCFI hash mismatch (have %08x, want %08x): disabled safely\n",
+			name, have, want);
+		return false;
+	}
 	return true;
 #endif
 }
@@ -593,8 +599,8 @@ static const struct dma_buf_ops ukv_dma_buf_ops = {
  * plain dma_buf_ops whose attach slot is mem_buf_dma_buf_attach itself, which container_of()s
  * back to this struct.  Field order is ABI with mem_buf_dev, checked against the warsaw source.
  *
- * Off by default because every importer, KGSL included, then sees a mem_buf buffer rather than a
- * foreign one; only the panel-scanout configuration needs that.
+ * On by default because both msm_vidc and the panel-scanout path need it; disabled automatically
+ * (ukv_mb_ready = false) if any mem_buf symbol is absent or fails the kCFI hash check.
  */
 struct ukv_mem_buf_ops {
 	struct mem_buf_vmperm *(*lookup)(struct dma_buf *dmabuf);
