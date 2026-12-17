@@ -80,6 +80,7 @@
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
 #include <linux/udmabuf.h>
 #include <uapi/linux/fcntl.h>
 
@@ -270,12 +271,69 @@ static int (*ukv_mb_dma_buf_attach)(struct dma_buf *dmabuf,
 static struct mem_buf_vmperm *(*ukv_mb_vmperm_alloc)(struct sg_table *sgt);
 static int (*ukv_mb_vmperm_release)(struct mem_buf_vmperm *vmperm);
 
+static int ukv_proto_mb_attach(struct dma_buf *dmabuf,
+			       struct dma_buf_attachment *attachment)
+{
+	WARN_ON_ONCE(1);
+	return -EINVAL;
+}
+static struct mem_buf_vmperm *ukv_proto_mb_alloc(struct sg_table *sgt)
+{
+	WARN_ON_ONCE(1);
+	return ERR_PTR(-EINVAL);
+}
+static int ukv_proto_mb_release(struct mem_buf_vmperm *vmperm)
+{
+	WARN_ON_ONCE(1);
+	return -EINVAL;
+}
+
+/*
+ * ARM64 Clang kCFI places each address-taken function's 32-bit type hash immediately before its
+ * entry point (offset -4), matching what indirect call sites check via `ldur w16, [xN, #-4]`.
+ * With CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS, two pre-entry slots (-8..-4) carry a struct ftrace_ops
+ * pointer on traceable functions (not on notrace ones), so fail closed rather than guessing.
+ */
+static bool ukv_same_cfi(const void *ours, unsigned long theirs, const char *name)
+{
+#if !defined(CONFIG_CFI_CLANG)
+	return true;
+#elif defined(CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS)
+	pr_warn("msm_prime: %s kCFI check unsupported with DYNAMIC_FTRACE_WITH_CALL_OPS: disabled safely\n",
+		name);
+	return false;
+#else
+	u32 want, have;
+
+	if (get_kernel_nofault(want, (const u32 *)ours - 1) ||
+	    get_kernel_nofault(have, (const u32 *)theirs - 1)) {
+		pr_warn("msm_prime: %s kCFI hash unreadable: disabled safely\n", name);
+		return false;
+	}
+	if (want != have) {
+		pr_warn("msm_prime: %s kCFI hash mismatch (have %08x, want %08x): disabled safely\n",
+			name, have, want);
+		return false;
+	}
+	return true;
+#endif
+}
+
+static unsigned long ukv_mb_sym(const char *name, const void *proto)
+{
+	unsigned long addr = ukv_sym(name);
+
+	if (!addr)
+		return 0;
+	return ukv_same_cfi(proto, addr, name) ? addr : 0;
+}
+
 static void ukv_resolve_optional(void)
 {
 	ukv_lookup_size_offset = (void *)ukv_sym("kallsyms_lookup_size_offset");
-	ukv_mb_dma_buf_attach = (void *)ukv_sym("mem_buf_dma_buf_attach");
-	ukv_mb_vmperm_alloc = (void *)ukv_sym("mem_buf_vmperm_alloc");
-	ukv_mb_vmperm_release = (void *)ukv_sym("mem_buf_vmperm_release");
+	ukv_mb_dma_buf_attach = (void *)ukv_mb_sym("mem_buf_dma_buf_attach", ukv_proto_mb_attach);
+	ukv_mb_vmperm_alloc = (void *)ukv_mb_sym("mem_buf_vmperm_alloc", ukv_proto_mb_alloc);
+	ukv_mb_vmperm_release = (void *)ukv_mb_sym("mem_buf_vmperm_release", ukv_proto_mb_release);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -541,8 +599,8 @@ static const struct dma_buf_ops ukv_dma_buf_ops = {
  * plain dma_buf_ops whose attach slot is mem_buf_dma_buf_attach itself, which container_of()s
  * back to this struct.  Field order is ABI with mem_buf_dev, checked against the warsaw source.
  *
- * Off by default because every importer, KGSL included, then sees a mem_buf buffer rather than a
- * foreign one; only the panel-scanout configuration needs that.
+ * On by default because both msm_vidc and the panel-scanout path need it; disabled automatically
+ * (ukv_mb_ready = false) if any mem_buf symbol is absent or fails the kCFI hash check.
  */
 struct ukv_mem_buf_ops {
 	struct mem_buf_vmperm *(*lookup)(struct dma_buf *dmabuf);
