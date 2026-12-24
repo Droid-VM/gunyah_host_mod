@@ -48,6 +48,9 @@
  *     built-in's size_limit_mb, is the one that counts; in paramonly mode the
  *     built-in's own variable is what we raise, and it is clamped to what its
  *     int math can survive.
+ *   - msm_prime=1 (Qualcomm only; the default before 6.12) exports new buffers dressed
+ *     as mem_buf dma-bufs so the msm display driver will PRIME-import them;
+ *     see ukv_mb_ops and ukv_mp_ops below.
  */
 
 #define pr_fmt(fmt) "udmabuf_kv: " fmt
@@ -78,6 +81,7 @@
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
 #include <linux/udmabuf.h>
 #include <uapi/linux/fcntl.h>
 
@@ -91,6 +95,10 @@
  * must not stand in for.  Both this build-time bound and a runtime symbol probe
  * have to agree before anything is hooked. */
 #define UKV_FOLIO_ERA	(LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0))
+
+/* Which of Qualcomm's two sets of mem_buf prototypes msm_prime is built with: the 6.12 one (SM8850:
+ * mem_buf_vmperm_alloc() takes a release callback and a kref) or the one before it (one argument). */
+#define UKV_MSM_PRIME	(LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0))
 
 /*
  * In native mode this is our own ceiling.  In override and paramonly modes it is ALSO pushed into
@@ -178,6 +186,18 @@ static int stat_failed;
 module_param(stat_failed, int, 0444);
 MODULE_PARM_DESC(stat_failed, "create attempts this module rejected (read-only).");
 
+/* msm_vidc and the panel both need it.  Read at each create, so it can be flipped at runtime; buffers
+ * already exported keep whatever ops they were born with.  On by default before 6.12; there crosvm
+ * switches it on when a VM has a direct decoder or a KMS display. */
+static bool msm_prime = !UKV_MSM_PRIME;
+module_param(msm_prime, bool, 0644);
+MODULE_PARM_DESC(msm_prime,
+	"Export new dma-bufs as Qualcomm mem_buf buffers so msm_drm can PRIME-import them (scanout) and msm_vidc take them. Default on before 6.12, off from there.");
+
+static int stat_mem_buf;
+module_param(stat_mem_buf, int, 0444);
+MODULE_PARM_DESC(stat_mem_buf, "dma-bufs exported as mem_buf buffers (read-only).");
+
 /* ------------------------------------------------------------------------- */
 /* Runtime symbols (none of these are guaranteed by the GKI module KMI)       */
 /* ------------------------------------------------------------------------- */
@@ -243,19 +263,92 @@ static unsigned long ukv_sym_named(const char *name, const char *override,
 	return addr;
 }
 
+/*
+ * Qualcomm mem_buf (vendor module mem_buf_dev), resolved by name like everything else so the
+ * module still loads where it does not exist.  The prototypes are copied from
+ * include/linux/mem-buf-exporter.h of the warsaw kernel and must stay exact: these are indirect
+ * calls under CONFIG_CFI_CLANG, where a prototype that is merely compatible resets the SoC (see
+ * ukv_seals).  struct mem_buf_vmperm stays opaque; only its pointer type takes part in the hash.
+ */
+struct mem_buf_vmperm;
+
+#if !UKV_MSM_PRIME
+static int (*ukv_mb_dma_buf_attach)(struct dma_buf *dmabuf,
+				    struct dma_buf_attachment *attachment);
+static struct mem_buf_vmperm *(*ukv_mb_vmperm_alloc)(struct sg_table *sgt);
+static int (*ukv_mb_vmperm_release)(struct mem_buf_vmperm *vmperm);
+
+static int ukv_proto_mb_attach(struct dma_buf *dmabuf,
+			       struct dma_buf_attachment *attachment)
+{
+	WARN_ON_ONCE(1);
+	return -EINVAL;
+}
+static struct mem_buf_vmperm *ukv_proto_mb_alloc(struct sg_table *sgt)
+{
+	WARN_ON_ONCE(1);
+	return ERR_PTR(-EINVAL);
+}
+static int ukv_proto_mb_release(struct mem_buf_vmperm *vmperm)
+{
+	WARN_ON_ONCE(1);
+	return -EINVAL;
+}
+#endif
+
+/*
+ * ARM64 Clang kCFI places each address-taken function's 32-bit type hash immediately before its
+ * entry point (offset -4), matching what indirect call sites check via `ldur w16, [xN, #-4]`.
+ * With CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS, two pre-entry slots (-8..-4) carry a struct ftrace_ops
+ * pointer on traceable functions (not on notrace ones), so fail closed rather than guessing.
+ */
+static bool ukv_same_cfi(const void *ours, unsigned long theirs, const char *name)
+{
+#if !defined(CONFIG_CFI_CLANG)
+	return true;
+#elif defined(CONFIG_DYNAMIC_FTRACE_WITH_CALL_OPS)
+	pr_warn("msm_prime: %s kCFI check unsupported with DYNAMIC_FTRACE_WITH_CALL_OPS: disabled safely\n",
+		name);
+	return false;
+#else
+	u32 want, have;
+
+	if (get_kernel_nofault(want, (const u32 *)ours - 1) ||
+	    get_kernel_nofault(have, (const u32 *)theirs - 1)) {
+		pr_warn("msm_prime: %s kCFI hash unreadable: disabled safely\n", name);
+		return false;
+	}
+	if (want != have) {
+		pr_warn("msm_prime: %s kCFI hash mismatch (have %08x, want %08x): disabled safely\n",
+			name, have, want);
+		return false;
+	}
+	return true;
+#endif
+}
+
+static unsigned long ukv_mb_sym(const char *name, const void *proto)
+{
+	unsigned long addr = ukv_sym(name);
+
+	if (!addr)
+		return 0;
+	return ukv_same_cfi(proto, addr, name) ? addr : 0;
+}
+
 static void ukv_resolve_optional(void)
 {
 	ukv_lookup_size_offset = (void *)ukv_sym("kallsyms_lookup_size_offset");
+#if !UKV_MSM_PRIME
+	ukv_mb_dma_buf_attach = (void *)ukv_mb_sym("mem_buf_dma_buf_attach", ukv_proto_mb_attach);
+	ukv_mb_vmperm_alloc = (void *)ukv_mb_sym("mem_buf_vmperm_alloc", ukv_proto_mb_alloc);
+	ukv_mb_vmperm_release = (void *)ukv_mb_sym("mem_buf_vmperm_release", ukv_proto_mb_release);
+#endif
 }
 
 /* ------------------------------------------------------------------------- */
 /* The driver (shared by native and override mode)                             */
 /* ------------------------------------------------------------------------- */
-
-/* msm_prime (see there) exists on 6.12 builds only. */
-#define UKV_MSM_PRIME	(LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0))
-
-struct mem_buf_vmperm;
 
 struct udmabuf_kv {
 	pgoff_t pagecount;
@@ -268,6 +361,11 @@ struct udmabuf_kv {
 	struct mem_buf_vmperm *vmperm;
 	struct sg_table vmperm_sgt;
 	struct kref kref;
+#else
+	/* msm_prime only: the permission record mem_buf hands to importers, and the page list it
+	 * points at (never DMA-mapped by us). */
+	struct mem_buf_vmperm *vmperm;
+	struct sg_table *mb_sgt;
 #endif
 };
 
@@ -445,6 +543,14 @@ static void ukv_free(struct udmabuf_kv *ubuf)
 		stat_release_sg++;
 		ukv_put_sg_table(dev, ubuf->sg, DMA_BIDIRECTIONAL, 0);
 	}
+#if !UKV_MSM_PRIME	/* on 6.12 the vmperm goes with its kref (ukv_mp_kref_release) */
+	if (ubuf->vmperm)
+		ukv_mb_vmperm_release(ubuf->vmperm);
+	if (ubuf->mb_sgt) {
+		sg_free_table(ubuf->mb_sgt);
+		kfree(ubuf->mb_sgt);
+	}
+#endif
 
 	for (pg = 0; pg < ubuf->pagecount; pg++)
 		put_page(ubuf->pages[pg]);
@@ -537,15 +643,6 @@ static const struct dma_buf_ops ukv_dma_buf_ops = {
  */
 #if UKV_MSM_PRIME
 
-static bool msm_prime;
-module_param(msm_prime, bool, 0644);
-MODULE_PARM_DESC(msm_prime,
-	"Export new buffers through Qualcomm's mem_buf, as the host's own, so msm_vidc and msm_drm take them (1). Default 0.");
-
-static int stat_msm_prime;
-module_param(stat_msm_prime, int, 0444);
-MODULE_PARM_DESC(stat_msm_prime, "dma-bufs exported through mem_buf (read-only).");
-
 /* include/linux/mem-buf-exporter.h (SM8850, 6.12); dma_ops.attach must be NULL: mem_buf_dma_buf_export() sets it. */
 struct mem_buf_dma_buf_ops {
 	struct mem_buf_vmperm *(*lookup)(struct dma_buf *dmabuf);
@@ -592,52 +689,7 @@ static struct dma_buf *ukv_proto_export(struct dma_buf_export_info *exp_info,
 	return ERR_PTR(-EINVAL);
 }
 
-#define UKV_A64_NOP	0xd503201f
-
-/**
- * ukv_same_cfi - would an indirect call through OURS's prototype to THEIRS pass kCFI?
- *
- * arm64 kCFI keeps a function's 32-bit type hash in the word before its entry, or before the
- * patchable-entry NOPs in front of it; both functions here are built with the kernel's flags, so
- * they have the same words in front, NOPs where it pads, and the hash where it keeps it. Compared
- * word for word back to our hash: equal, the prototypes are equal as far as CFI can tell.
- */
-static bool ukv_same_cfi(const void *ours, unsigned long theirs, const char *name)
-{
-#ifdef CONFIG_CFI_CLANG
-	const u32 *a = ours, *b = (const u32 *)theirs;
-	int i;
-
-	for (i = 1; i <= 4; i++) {
-		u32 want = READ_ONCE(a[-i]), have = READ_ONCE(b[-i]);
-
-		if (want != have) {
-			pr_warn("msm_prime: %s has kCFI type %08x, not %08x: not the prototype this module calls it with\n",
-				name, have, want);
-			return false;
-		}
-		if (want != UKV_A64_NOP)
-			return true;
-	}
-	pr_warn("msm_prime: no kCFI type hash found in front of a function of ours; %s left alone\n", name);
-	return false;
-#else
-	return true;
-#endif
-}
-
-static unsigned long ukv_mb_sym(const char *name, const void *proto)
-{
-	unsigned long addr = ukv_sym(name);
-
-	if (!addr) {
-		pr_info("msm_prime: %s not in kallsyms (no Qualcomm mem_buf here)\n", name);
-		return 0;
-	}
-	return ukv_same_cfi(proto, addr, name) ? addr : 0;
-}
-
-static void ukv_mb_resolve(void)
+static void __init ukv_mb_setup(void)
 {
 	ukv_mb.alloc = (void *)ukv_mb_sym("mem_buf_vmperm_alloc", ukv_proto_alloc);
 	ukv_mb.free = (void *)ukv_mb_sym("mem_buf_vmperm_free", ukv_proto_free);
@@ -756,7 +808,6 @@ static struct dma_buf *ukv_export(struct udmabuf_kv *ubuf, struct dma_buf_export
 		ukv_mb.free(ubuf->vmperm);
 		goto err_sgt;
 	}
-	stat_msm_prime++;
 	return buf;
 
 err_sgt:
@@ -765,15 +816,121 @@ err_sgt:
 	return ERR_PTR(ret);
 }
 
-#else /* !UKV_MSM_PRIME */
+#else /* !UKV_MSM_PRIME: the calls as the kernels before 6.12 have them */
 
-static void ukv_mb_resolve(void)
+/*
+ * msm_drm refuses to PRIME-import anything that is not a mem_buf dma-buf: msm_gem_prime_import()
+ * asks mem_buf_dma_buf_copy_vmperm() for the buffer's VM permissions, and to_mem_buf_vmperm()
+ * answers -EINVAL ("get vmid list failure") unless dmabuf->ops->attach IS mem_buf_dma_buf_attach.
+ * Our pages are ordinary host RAM, owned by HLOS alone -- exactly what mem_buf_vmperm_alloc()
+ * records for a fresh qcom system-heap buffer -- so the honest answer is available, it just has
+ * to be asked through mem_buf's own layout.
+ *
+ * That layout is struct mem_buf_dma_buf_ops: the exporter's lookup and attach in front of a
+ * plain dma_buf_ops whose attach slot is mem_buf_dma_buf_attach itself, which container_of()s
+ * back to this struct.  Field order is ABI with mem_buf_dev, checked against the warsaw source.
+ *
+ * On by default because both msm_vidc and the panel-scanout path need it; disabled automatically
+ * (ukv_mb_ready = false) if any mem_buf symbol is absent or fails the kCFI hash check.
+ */
+struct ukv_mem_buf_ops {
+	struct mem_buf_vmperm *(*lookup)(struct dma_buf *dmabuf);
+	int (*attach)(struct dma_buf *dmabuf, struct dma_buf_attachment *a);
+	struct dma_buf_ops dma_ops;
+};
+
+static struct mem_buf_vmperm *ukv_mb_lookup(struct dma_buf *buf)
 {
+	struct udmabuf_kv *ubuf = buf->priv;
+
+	return ubuf->vmperm;
+}
+
+/* ukv_dma_buf_ops has no attach of its own; mem_buf_dma_buf_attach still calls one. */
+static int ukv_mb_attach(struct dma_buf *buf, struct dma_buf_attachment *at)
+{
+	return 0;
+}
+
+static struct ukv_mem_buf_ops ukv_mb_ops __ro_after_init;
+static bool ukv_mb_ready __ro_after_init;
+
+static void __init ukv_mb_setup(void)
+{
+	if (!ukv_mb_dma_buf_attach || !ukv_mb_vmperm_alloc || !ukv_mb_vmperm_release)
+		return;
+	ukv_mb_ops.lookup = ukv_mb_lookup;
+	ukv_mb_ops.attach = ukv_mb_attach;
+	ukv_mb_ops.dma_ops = ukv_dma_buf_ops;
+	ukv_mb_ops.dma_ops.attach = ukv_mb_dma_buf_attach;
+	ukv_mb_ready = true;
+	pr_info("mem_buf present: msm_prime available (now %s)\n",
+		READ_ONCE(msm_prime) ? "on" : "off");
+}
+
+/**
+ * ukv_mb_dress - give @ubuf the permission record that makes it a mem_buf buffer.
+ *
+ * Returns the ops to export with.  Any failure falls back to the plain ops: the buffer then
+ * still works everywhere except as a scanout source, which the display side already handles by
+ * copying.
+ */
+static const struct dma_buf_ops *ukv_mb_dress(struct udmabuf_kv *ubuf)
+{
+	struct mem_buf_vmperm *vmperm;
+	struct sg_table *sgt;
+
+	if (!READ_ONCE(msm_prime) || !ukv_mb_ready)
+		return &ukv_dma_buf_ops;
+
+	/* mem_buf keeps this for lend/share/reclaim, never for importers.  A real page list rather
+	 * than NULL, so a lend attempt fails on permissions instead of dereferencing nothing. */
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		goto plain;
+	if (sg_alloc_table_from_pages(sgt, ubuf->pages, ubuf->pagecount, 0,
+				      ubuf->pagecount << PAGE_SHIFT, GFP_KERNEL) < 0) {
+		kfree(sgt);
+		goto plain;
+	}
+	vmperm = ukv_mb_vmperm_alloc(sgt);
+	if (IS_ERR_OR_NULL(vmperm)) {
+		sg_free_table(sgt);
+		kfree(sgt);
+		goto plain;
+	}
+	ubuf->mb_sgt = sgt;
+	ubuf->vmperm = vmperm;
+	return &ukv_mb_ops.dma_ops;
+
+plain:
+	pr_warn_ratelimited("mem_buf dress failed; exporting a plain buffer\n");
+	return &ukv_dma_buf_ops;
+}
+
+/* Undo ukv_mb_dress for a buffer that never got exported. */
+static void ukv_mb_undress(struct udmabuf_kv *ubuf)
+{
+	if (ubuf->vmperm) {
+		ukv_mb_vmperm_release(ubuf->vmperm);
+		ubuf->vmperm = NULL;
+	}
+	if (ubuf->mb_sgt) {
+		sg_free_table(ubuf->mb_sgt);
+		kfree(ubuf->mb_sgt);
+		ubuf->mb_sgt = NULL;
+	}
 }
 
 static struct dma_buf *ukv_export(struct udmabuf_kv *ubuf, struct dma_buf_export_info *exp_info)
 {
-	return dma_buf_export(exp_info);
+	struct dma_buf *buf;
+
+	exp_info->ops = ukv_mb_dress(ubuf);
+	buf = dma_buf_export(exp_info);
+	if (IS_ERR(buf))
+		ukv_mb_undress(ubuf);
+	return buf;
 }
 
 #endif /* UKV_MSM_PRIME */
@@ -924,6 +1081,8 @@ static long ukv_create(struct miscdevice *device,
 		ret = PTR_ERR(buf);
 		goto err;
 	}
+	if (ubuf->vmperm)
+		stat_mem_buf++;
 
 	flags = 0;
 	if (head->flags & UDMABUF_FLAGS_CLOEXEC)
@@ -1401,7 +1560,7 @@ static int __init ukv_init(void)
 
 	ukv_resolve_lookup_name();
 	ukv_resolve_optional();
-	ukv_mb_resolve();
+	ukv_mb_setup();
 
 	if (!strcmp(force_mode, "native"))
 		m = UKV_NATIVE;
